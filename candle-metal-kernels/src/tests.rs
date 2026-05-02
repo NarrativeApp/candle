@@ -2620,9 +2620,11 @@ fn test_mpsgraph_conv2d_basic() {
     let output_buf = device
         .new_buffer(output_size * std::mem::size_of::<f32>(), RESOURCE_OPTIONS)
         .unwrap();
+    let command_queue = device.new_command_queue().unwrap();
 
     call_mpsgraph_conv2d(
         &device,
+        &command_queue,
         &config,
         DType::F32,
         &input_buf,
@@ -2630,6 +2632,9 @@ fn test_mpsgraph_conv2d_basic() {
         &output_buf,
     )
     .unwrap();
+    // The async path encodes + commits but does not wait. Drain the queue
+    // before reading so the result is visible on the CPU side.
+    drain_queue(&command_queue);
 
     let results: Vec<f32> = read_to_vec(&output_buf, output_size);
 
@@ -2691,11 +2696,13 @@ fn test_mpsgraph_conv2d_benchmark() {
     let output_buf = device
         .new_buffer(output_size * std::mem::size_of::<f32>(), RESOURCE_OPTIONS)
         .unwrap();
+    let command_queue = device.new_command_queue().unwrap();
 
     // Warmup
     for _ in 0..5 {
         call_mpsgraph_conv2d(
             &device,
+            &command_queue,
             &config,
             DType::F32,
             &input_buf,
@@ -2704,6 +2711,7 @@ fn test_mpsgraph_conv2d_benchmark() {
         )
         .unwrap();
     }
+    drain_queue(&command_queue);
 
     // Benchmark
     let iterations = 20;
@@ -2711,6 +2719,7 @@ fn test_mpsgraph_conv2d_benchmark() {
     for _ in 0..iterations {
         call_mpsgraph_conv2d(
             &device,
+            &command_queue,
             &config,
             DType::F32,
             &input_buf,
@@ -2719,6 +2728,7 @@ fn test_mpsgraph_conv2d_benchmark() {
         )
         .unwrap();
     }
+    drain_queue(&command_queue);
     let elapsed = start.elapsed();
 
     println!("\n=== MPSGraph Conv2d Benchmark ===");
@@ -2728,4 +2738,155 @@ fn test_mpsgraph_conv2d_benchmark() {
     println!("Per call: {:.2}ms", elapsed.as_secs_f64() * 1000.0 / iterations as f64);
     println!("\nExpected: ~12ms/call (MPSGraph NCHW)");
     println!("Compared to im2col+GEMM: ~157ms/call (13x slower)");
+}
+
+/// Drain a Metal command queue: enqueue an empty command buffer, commit
+/// it, and wait for completion. Cheap synchronization point; used by the
+/// MPSGraph tests to wait for the async-encoded GPU work to finish before
+/// inspecting outputs or measuring `currentAllocatedSize`.
+#[allow(dead_code)]
+fn drain_queue(queue: &CommandQueue) {
+    use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
+    let cb = queue.commandBuffer().expect("commandBuffer");
+    cb.commit();
+    cb.waitUntilCompleted();
+}
+
+/// Repro for the MPSGraphTensorData / NSMutableArray leak fixed in
+/// `mpsgraph_conv.rs`. Without the autorelease calls in the per-call hot
+/// path, every `call_mpsgraph_conv2d` invocation leaks 5 owned Obj-C
+/// objects whose 3 `MPSGraphTensorData` retain their input/weight/output
+/// `MTLBuffer`s — making freshly-allocated output buffers immortal.
+///
+/// The test allocates a fresh output buffer per iteration (matching the
+/// real model's per-call output allocation in
+/// `metal_backend::conv2d_mpsgraph`) and watches Metal's
+/// `currentAllocatedSize` over the loop. With the leak the buffers stay
+/// alive forever: 200 iterations × ~16 MB/buffer = ~3.2 GB of Metal-tracked
+/// growth. With the fix, each output buffer is released when its wrapper
+/// drains from the autorelease pool and the metric stays bounded.
+///
+/// The threshold (300 MB total growth across 200 iterations = ~1.5 MB/iter)
+/// is well below the leak signal (~16 MB/iter) and high enough to absorb
+/// allocator slop, the cached graph, and one or two output buffers held by
+/// pending command buffers.
+#[test]
+fn test_mpsgraph_conv2d_no_leak() {
+    let device = device();
+    let command_queue = device.new_command_queue().unwrap();
+
+    // Mid-size config — deliberately one of BiRefNet's hot blocks, so the
+    // numbers in the failure message are representative of the production
+    // workload that surfaced this bug.
+    let config = MpsGraphConv2dConfig {
+        batch: 1,
+        in_channels: 64,
+        out_channels: 64,
+        height: 256,
+        width: 256,
+        kernel_h: 3,
+        kernel_w: 3,
+        stride: 1,
+        padding: 1,
+        dilation: 1,
+        groups: 1,
+    };
+
+    let input_size = config.batch * config.in_channels * config.height * config.width;
+    let weight_size =
+        config.out_channels * (config.in_channels / config.groups) * config.kernel_h * config.kernel_w;
+    let output_size =
+        config.batch * config.out_channels * config.out_height() * config.out_width();
+
+    let input_data: Vec<f32> = (0..input_size).map(|i| (i as f32) * 0.001).collect();
+    let weight_data: Vec<f32> = (0..weight_size).map(|i| (i as f32) * 0.0001).collect();
+
+    let input_buf = new_buffer(&device, &input_data);
+    let weight_buf = new_buffer(&device, &weight_data);
+
+    // Warmup: populate the graph cache + first-call allocator state. The
+    // first call also compiles the MPSGraph executable into the static
+    // cache, which is a one-time fixed cost we want to exclude from the
+    // measurement window below.
+    {
+        let warmup_out = device
+            .new_buffer(output_size * std::mem::size_of::<f32>(), RESOURCE_OPTIONS)
+            .unwrap();
+        for _ in 0..5 {
+            call_mpsgraph_conv2d(
+                &device,
+                &command_queue,
+                &config,
+                DType::F32,
+                &input_buf,
+                &weight_buf,
+                &warmup_out,
+            )
+            .unwrap();
+        }
+        drain_queue(&command_queue);
+    }
+    drain_queue(&command_queue);
+
+    let baseline = device.current_allocated_size();
+
+    let iterations = 200;
+    for _ in 0..iterations {
+        // Fresh output buffer per iteration mirrors the real model:
+        // `metal_backend::conv2d_mpsgraph` allocates a new output buffer
+        // for each conv call. With the leak, every wrapper retains its
+        // output MTLBuffer and the buffers pile up.
+        let output_buf = device
+            .new_buffer(output_size * std::mem::size_of::<f32>(), RESOURCE_OPTIONS)
+            .unwrap();
+        call_mpsgraph_conv2d(
+            &device,
+            &command_queue,
+            &config,
+            DType::F32,
+            &input_buf,
+            &weight_buf,
+            &output_buf,
+        )
+        .unwrap();
+        // `output_buf` goes out of scope here. With the fix the wrapper
+        // releases the buffer's retain and Metal reclaims it. Without the
+        // fix, the wrapper keeps it alive forever.
+    }
+    drain_queue(&command_queue);
+
+    let after = device.current_allocated_size();
+    let growth = after.saturating_sub(baseline);
+    let per_call = growth as f64 / iterations as f64;
+    let bytes_per_output = output_size * std::mem::size_of::<f32>();
+
+    eprintln!(
+        "MPSGraph conv2d leak probe: {} iterations, output buffer {} KB/call",
+        iterations,
+        bytes_per_output / 1024,
+    );
+    eprintln!(
+        "  currentAllocatedSize: {} -> {} ({} MB grown, {:.1} KB/call)",
+        baseline,
+        after,
+        growth / (1024 * 1024),
+        per_call / 1024.0,
+    );
+
+    // Threshold: 300 MB total growth across 200 iterations of 16 MB output
+    // buffers. With the leak this hits ~3.2 GB. Without, it stays under
+    // ~50 MB even after generous allowance for the cached graph, queued
+    // command buffers, and allocator slop.
+    let threshold_bytes: usize = 300 * 1024 * 1024;
+    assert!(
+        growth < threshold_bytes,
+        "currentAllocatedSize grew by {} MB across {} conv2d calls (limit {} MB) — \
+         the wrapper objects in call_mpsgraph_conv2d_inner are likely no longer \
+         being autoreleased, so MPSGraphTensorData is pinning each output buffer. \
+         Per-call growth: {:.1} MB.",
+        growth / (1024 * 1024),
+        iterations,
+        threshold_bytes / (1024 * 1024),
+        per_call / (1024.0 * 1024.0),
+    );
 }
