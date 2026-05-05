@@ -232,6 +232,14 @@ unsafe fn call_mpsgraph_conv2d_inner(
     ];
     let input_tensor_data = NonNull::new(input_tensor_data)
         .ok_or_else(|| MetalKernelError::LoadLibraryError("Failed to create input tensor data".into()))?;
+    // `alloc` + `init` returns +1 retain. Hand it to the autorelease pool
+    // (created in the outer `call_mpsgraph_conv2d` and drained at exit) so
+    // the wrapper — and therefore its retain on the input MTLBuffer — is
+    // released after this call. Without this, every conv2d call leaks an
+    // MPSGraphTensorData that pins its underlying buffer, making
+    // intermediate activation buffers immortal across the model's forward
+    // pass and pushing macOS jetsam to kill long-running processes.
+    let _: *mut AnyObject = msg_send![input_tensor_data.as_ptr(), autorelease];
 
     // Create MPSGraphTensorData for weights using MTLBuffer directly
     let weights_buffer_ptr: *mut AnyObject = weights.as_ref() as *const _ as *mut AnyObject;
@@ -244,6 +252,7 @@ unsafe fn call_mpsgraph_conv2d_inner(
     ];
     let weight_tensor_data = NonNull::new(weight_tensor_data)
         .ok_or_else(|| MetalKernelError::LoadLibraryError("Failed to create weight tensor data".into()))?;
+    let _: *mut AnyObject = msg_send![weight_tensor_data.as_ptr(), autorelease];
 
     // Create output tensor data using MTLBuffer directly
     let output_buffer_ptr: *mut AnyObject = output.as_ref() as *const _ as *mut AnyObject;
@@ -256,15 +265,20 @@ unsafe fn call_mpsgraph_conv2d_inner(
     ];
     let output_tensor_data = NonNull::new(output_tensor_data)
         .ok_or_else(|| MetalKernelError::LoadLibraryError("Failed to create output tensor data".into()))?;
+    let _: *mut AnyObject = msg_send![output_tensor_data.as_ptr(), autorelease];
 
     // Create inputs array (order must match feeds_array used during compilation)
     let inputs_array: *mut AnyObject = msg_send![ns_array_class, new];
     let _: () = msg_send![inputs_array, addObject: input_tensor_data.as_ptr()];
     let _: () = msg_send![inputs_array, addObject: weight_tensor_data.as_ptr()];
+    // `new` returns +1 retain. encodeToCommandBuffer: reads the array
+    // synchronously, so it can be reclaimed at pool drain.
+    let _: *mut AnyObject = msg_send![inputs_array, autorelease];
 
     // Create results array for output
     let results_array: *mut AnyObject = msg_send![ns_array_class, new];
     let _: () = msg_send![results_array, addObject: output_tensor_data.as_ptr()];
+    let _: *mut AnyObject = msg_send![results_array, autorelease];
 
     // Create MPSCommandBuffer from queue (required for MPSGraphExecutable)
     let mps_cmd_buffer_class = AnyClass::get(c"MPSCommandBuffer")
@@ -410,13 +424,16 @@ unsafe fn create_cached_graph(
     let shaped_type_class = AnyClass::get(c"MPSGraphShapedType")
         .ok_or_else(|| MetalKernelError::LoadLibraryError("MPSGraphShapedType not found".into()))?;
 
-    // Create MPSGraphShapedType for input
+    // Create MPSGraphShapedType for input. Used only to build the feeds
+    // dict for `compileWithDevice:`; not held by the resulting executable,
+    // so it can be reclaimed at this function's pool drain.
     let input_shaped_type: *mut AnyObject = msg_send![shaped_type_class, alloc];
     let input_shaped_type: *mut AnyObject = msg_send![
         input_shaped_type,
         initWithShape: input_shape,
         dataType: mps_dtype
     ];
+    let _: *mut AnyObject = msg_send![input_shaped_type, autorelease];
 
     // Create MPSGraphShapedType for weight
     let weight_shaped_type: *mut AnyObject = msg_send![shaped_type_class, alloc];
@@ -425,6 +442,7 @@ unsafe fn create_cached_graph(
         initWithShape: weight_shape,
         dataType: mps_dtype
     ];
+    let _: *mut AnyObject = msg_send![weight_shaped_type, autorelease];
 
     // Create feeds dictionary: MPSGraphTensor* -> MPSGraphShapedType*
     let dict_class = AnyClass::get(c"NSMutableDictionary")
@@ -432,9 +450,11 @@ unsafe fn create_cached_graph(
     let feeds_dict: *mut AnyObject = msg_send![dict_class, new];
     let _: () = msg_send![feeds_dict, setObject: input_shaped_type, forKey: input_placeholder.as_ptr()];
     let _: () = msg_send![feeds_dict, setObject: weight_shaped_type, forKey: weight_placeholder.as_ptr()];
+    let _: *mut AnyObject = msg_send![feeds_dict, autorelease];
 
     let targets_array: *mut AnyObject = msg_send![ns_array_class, new];
     let _: () = msg_send![targets_array, addObject: output_tensor.as_ptr()];
+    let _: *mut AnyObject = msg_send![targets_array, autorelease];
 
     // Create MPSGraphCompilationDescriptor (can be nil for defaults)
     let compilation_desc: *mut AnyObject = std::ptr::null_mut();
